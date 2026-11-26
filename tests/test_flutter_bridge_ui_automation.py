@@ -1915,6 +1915,56 @@ SemanticsNode#0
         self.assertEqual(result["method"], "flutter-inspector-rect-center")
         self.assertEqual(result["inspector_snapshot"], "live")
 
+    def test_ios_device_hub_selector_taps_stay_inside_phone_viewport(self):
+        window = {
+            **simulator_window(2060, 81, 882, 800),
+            "owner_name": "Device Hub",
+            "name": "iPhone 17e",
+        }
+        content_match = content_match_result(
+            {"x": 458, "y": 182, "w": 206, "h": 446}, score_mean_abs_rgb=7.8,
+        )
+        for selector in ("key", "text"):
+            for rect_y, expected_point in [(-115, None), (829, None), (407, (561, 405))]:
+                with self.subTest(selector=selector, rect_y=rect_y):
+                    snapshot = logical_snapshot(390, 844, [{
+                        selector: "target",
+                        "rect": {"x": 180, "y": rect_y, "w": 30, "h": 30},
+                    }])
+                    snapshot_probe = (
+                        "_flutter_semantics_snapshot" if selector == "key"
+                        else "_flutter_inspector_snapshot"
+                    )
+                    with mock.patch.object(
+                        bridge_ios, snapshot_probe, return_value=(snapshot, None)
+                    ), mock.patch.object(
+                        bridge.shutil, "which", return_value="/usr/bin/xcrun"
+                    ), mock.patch.object(
+                        bridge_ios, "_ios_first_simulator_window", return_value=(window, None)
+                    ), mock.patch.object(
+                        bridge_ios, "_ios_host_window_content_match_probe", return_value=content_match
+                    ), mock.patch.object(
+                        bridge_ios, "_run_simctl_screenshot_image",
+                        return_value=(None, {"error": "screenshot failed", "code": "BACKEND_ERROR"}),
+                    ), mock.patch.object(
+                        bridge_ios, "_ios_tap_coordinates", return_value={"action": "tap"}
+                    ) as tap:
+                        result, status = bridge_ios._ios_simulator_dispatch(
+                            "tap", {selector: "target"}, device_id="8F0F",
+                        )
+
+                    if expected_point is None:
+                        tap.assert_not_called()
+                        self.assertEqual(status, 500)
+                        self.assertEqual(result["code"], "BACKEND_ERROR")
+                        self.assertEqual(result[selector], "target")
+                    else:
+                        tap.assert_called_once_with(
+                            *expected_point, device_id="8F0F", mapped_window=window,
+                        )
+                        self.assertEqual(status, 200)
+                        self.assertEqual(result["action"], "tap")
+
     def test_ios_tap_key_retries_poor_content_match(self):
         snapshot = logical_snapshot(402, 874, [{
             "key": "new_task_fab",

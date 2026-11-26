@@ -165,6 +165,10 @@ and focused. Check `status.ui_automation.actions` before sending input. The brid
 back to another visible device when the selected window cannot be verified. Do not switch devices
 during an input command: window verification and event delivery are separate operations.
 
+In Device Hub, `tap --key` and `tap --text` refuse mapped points outside the simulator display.
+Bring the element into view before retrying. Explicit `tap --x --y` coordinates remain relative to
+the outer window.
+
 ## Attach to an external debug app
 
 Use `launch` when the bridge should start the app. For an independently launched iOS Simulator app,

@@ -262,6 +262,7 @@ On iOS Simulator:
 - Keep the selected device visible, unminimized, and focused throughout the input command. Do not switch devices during dispatch: window verification and event delivery are separate operations. If `status.ui_automation.screen` reports no matching window, display the selected device and recheck status.
 - `tap --key` uses Flutter VM-service semantics identifiers and defaults to the matched semantics rect center after mapping it into the visible host Simulator window.
 - `tap --text` uses Flutter inspector selectors, widget screenshot matching when available, and the same mapped rectangle-center fallback.
+- In Device Hub, both selector taps refuse mapped points outside the simulator display. Bring the element into view before retrying. Explicit coordinates still use the outer window.
 - `type` sends host keystrokes to the currently focused control in the Simulator. Focus a text field first; the command does not choose a target by selector.
 - After tapping a text field on iOS, wait briefly before typing so the keyboard and focused input are ready.
 - The keystroke typing backend avoids the iOS paste permission prompt, but may be less suitable for long text or unusual characters than a future paste-based implementation.

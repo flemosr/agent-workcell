@@ -1702,6 +1702,20 @@ def _macos_tap_key(app_name, key, vm_service_url=None):
     return _macos_tap_selector(app_name, "key", key, vm_service_url)
 
 
+def _ios_tap_mapped_selector(x, y, window, content_rect, *, device_id, selector, value):
+    if window.get("owner_name") == "Device Hub":
+        left, top = float(content_rect["x"]), float(content_rect["y"])
+        right = left + float(content_rect["w"])
+        bottom = top + float(content_rect["h"])
+        if not (left <= x < right and top <= y < bottom):
+            return bridge_error(
+                "Tap point is outside the Device Hub simulator display. "
+                "Bring the element into view and retry.",
+                "BACKEND_ERROR", **{selector: value},
+            )
+    return _ios_tap_coordinates(x, y, device_id=device_id, mapped_window=window)
+
+
 def _ios_tap_logical_element(
         element, root_size, *, method, selector, value, device_id=None):
     if not root_size:
@@ -1775,7 +1789,9 @@ def _ios_tap_logical_element(
         x = float(matched_rect["x"]) + center["x"] * scale_x
         y = float(matched_rect["y"]) + center["y"] * scale_y
 
-    tapped = _ios_tap_coordinates(x, y, device_id=device_id, mapped_window=window)
+    tapped = _ios_tap_mapped_selector(
+        x, y, window, matched_rect, device_id=device_id, selector=selector, value=value,
+    )
     if "error" in tapped:
         return tapped
 
@@ -2049,7 +2065,9 @@ def _ios_tap_selector(selector, value, vm_service_url=None, device_id=None):
             key=value,
             image_match_error=detail,
         )
-    tapped = _ios_tap_coordinates(x, y, device_id=device_id, mapped_window=window)
+    tapped = _ios_tap_mapped_selector(
+        x, y, window, matched_rect, device_id=device_id, selector=selector, value=value,
+    )
     if "error" in tapped:
         return tapped
 
