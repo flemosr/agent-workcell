@@ -122,7 +122,7 @@ class FlutterCtl:
         return self._request("POST", "/launch", body=body, timeout=60)
 
     def attach(self, device=None):
-        """Attach to a running Flutter app on a device."""
+        """Start waiting to attach to a debug app on a device."""
         body = {"device": device} if device else None
         return self._request("POST", "/attach", body=body, timeout=60)
 
@@ -244,9 +244,14 @@ def main():
     launch_parser.add_argument("--device", "-d", help="Target device ID")
 
     attach_parser = subparsers.add_parser(
-        "attach", help="Attach to running Flutter app"
+        "attach",
+        help="Start waiting for a debug app's Dart VM service",
+        description=(
+            "Start Flutter attach, then use status to confirm it connected. "
+            "For iOS Simulator, start attach before starting the debug app."
+        ),
     )
-    attach_parser.add_argument("--device", "-d", help="Target device ID")
+    attach_parser.add_argument("--device", "-d", required=True, help="Target device ID")
 
     subparsers.add_parser("detach", help="Detach/stop Flutter app")
 

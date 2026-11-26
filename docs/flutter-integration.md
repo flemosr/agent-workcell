@@ -35,11 +35,12 @@ formatting, or Flutter web.
 
 ## Prerequisites
 
-- Flutter SDK installed on the host machine.
+- A host Flutter SDK that satisfies the project's Flutter and Dart constraints in `pubspec.yaml`.
+  Updating the sandbox image does not update the host SDK.
 - At least one configured Flutter target, such as iOS Simulator, Android Emulator, macOS desktop, or
   a physical device.
 - macOS host for the primary supported path. Linux Android Emulator support can follow.
-- For macOS desktop UI automation and screenshots, host privacy permissions such as Accessibility
+- For macOS-hosted UI automation and window capture, host privacy permissions such as Accessibility
   and Screen Recording may be required.
 
 ## Setup
@@ -138,6 +139,50 @@ workcell start-flutter-bridge --flutter-project-dir ./gui
 
 Then run the workcell without `--with-flutter`. The launcher writes connection details to
 `.workcell/flutter-config.json`, and future sessions can reuse those connection details.
+
+## iOS Simulator setup and launch
+
+On the Mac, use `flutter doctor -v` to check the host SDK and Xcode setup. Install a compatible iOS
+simulator runtime in Xcode and boot your device in Device Hub or the Simulator app, depending on
+which your Xcode installation provides. Use `xcrun simctl list devices booted` on the Mac to check
+which simulators are booted. A missing-runtime warning can matter even if another runtime is
+installed: confirm that the intended device appears in `flutterctl devices` and can build and run
+this project. For example, on Xcode 27.2 with Flutter 3.50.1, an iOS 26.4 simulator ran our debug
+fixture despite a warning about the missing iOS 27.2 runtime. This is not a compatibility guarantee
+for other projects or runtimes.
+
+Inside the sandbox, copy the exact iOS simulator `id` from `flutterctl devices`:
+
+```bash
+flutterctl devices
+flutterctl launch --device <simulator-uuid>
+flutterctl status
+```
+
+Use the UUID, especially with multiple booted devices; `--device ios` is not a platform selector.
+For bridge input, display the selected device in Device Hub or Simulator and keep its window visible
+and focused. Check `status.ui_automation.actions` before sending input. The bridge does not fall
+back to another visible device when the selected window cannot be verified.
+
+## Attach to an external debug app
+
+Use `launch` when the bridge should start the app. For an independently launched iOS Simulator app,
+start attach **before** opening the debug app on the selected simulator:
+
+```bash
+flutterctl attach --device <simulator-uuid>
+```
+
+Then start the app independently, for example by opening the installed debug build in the simulator.
+Do not use `flutterctl launch` while attach is waiting. `attaching` means the subprocess is up but
+no Dart VM service connection has been reported; use `flutterctl status` to confirm `attached`
+before requesting hot reload or VM-service inspection. If the app was already open, quit and
+relaunch it while attach waits. Discovery of an already-running iOS Simulator app can stall.
+
+If it keeps waiting, check `flutterctl logs` for Flutter's discovery warnings. Check the simulator
+UUID, make sure the app is a debug build, and allow Local Network access in the simulator if Flutter
+prompts for it. Use `flutterctl detach` to cancel a pending attach before retrying or switching to
+`flutterctl launch`.
 
 ## What agents can do through the bridge
 

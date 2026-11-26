@@ -105,7 +105,7 @@ flutterctl test                       # Test bridge connection
 flutterctl status                     # Bridge/app status, screenshot support, and UI automation capability
 flutterctl devices                    # List available host Flutter devices
 flutterctl launch [-d <device>]       # Launch on a device
-flutterctl attach [-d <device>]       # Attach to an already-running app
+flutterctl attach -d <device>         # Start waiting for a debug app's Dart VM service
 flutterctl detach                     # Stop the app process managed by the bridge
 flutterctl restart-bridge             # Restart the host bridge process
 flutterctl hot-reload                 # Hot reload
@@ -128,9 +128,11 @@ flutterctl wait --text "Ready"        # Wait for visible text when supported
 
 Status values:
 
-- `idle` - no app process managed by the bridge.
-- `running` - app launched through the bridge.
-- `attached` - bridge attached to an externally-running app.
+- `idle` - no Flutter subprocess managed by the bridge.
+- `launching` - Flutter run started; no VM service connection reported yet.
+- `running` - Flutter run reported a connected Dart VM service.
+- `attaching` - Flutter attach started; no VM service connection reported yet.
+- `attached` - Flutter attach reported a connected Dart VM service.
 - `error` - Flutter subprocess failed.
 
 ## Development Workflow
@@ -161,17 +163,28 @@ flutterctl launch --device macos
 flutterctl launch --device emulator-5554
 ```
 
-iOS Simulators usually need the exact device id shown by `flutterctl devices`, such as a
-CoreSimulator UUID. `--device ios` only works if Flutter reports a device whose name or id matches
-`ios`. If launch fails, run `flutterctl status` and `flutterctl logs` before changing code; they show the bridge state and underlying host `flutter run` output.
+For iOS, ask the user to check `flutter doctor -v` on the Mac. The host Flutter SDK is separate
+from the sandbox SDK and must satisfy the project's Flutter and Dart constraints. Install a compatible
+iOS simulator runtime in Xcode and boot the intended device in Device Hub or Simulator. Use the exact
+CoreSimulator UUID from `flutterctl devices`, not `--device ios`. If launch fails, check
+`flutterctl status` and `flutterctl logs` before changing code; a runtime warning alone does not prove
+that the selected installed runtime is unusable.
 
-Attach to an app that is already running from a host terminal, Xcode, or another Flutter tool:
+### Attaching to an independently launched iOS app
+
+Start attach before starting the debug app on the selected simulator:
 
 ```bash
-flutterctl devices
 flutterctl attach --device <ios-simulator-uuid>
-flutterctl status
 ```
+
+Then have the user open the installed debug app on that simulator (or run it independently from
+Xcode in debug mode). Wait for `flutterctl status` to show `attached` before VM-service inspection,
+hot reload, or hot restart. `attaching` is not a connected session. App-first discovery can stall;
+if the app is already running, ask the user to quit and relaunch it while attach waits. If discovery
+still stalls, check `flutterctl logs`, verify the UUID and debug build, and check any Local Network
+permission prompt on the simulator. Use `flutterctl detach` to cancel before retrying or using
+`flutterctl launch`.
 
 ### Switching Targets
 
@@ -244,17 +257,17 @@ On iOS Simulator:
 - `inspect` and `wait` use Flutter VM-service semantics data for `--key` selectors and inspector data for `--text` selectors when the launched app exposes a VM service.
 - iOS semantics and inspector rectangles are reported in root `flutter-logical-points`.
 - Selector taps map Flutter logical rectangles to `simulator-window-points` at action time. For `--key` selectors, the bridge composes ancestor semantics offsets so descendants in overlays, dialogs, and bottom sheets are reported in the same root coordinate space as top-level controls.
-- `tap --x --y` uses `simulator-window-points`; `x=0,y=0` is the top-left of the visible host Simulator window reported in `status.ui_automation.screen.simulator_window`.
+- `tap --x --y` uses `simulator-window-points`; `x=0,y=0` is the top-left of the selected device's visible Device Hub or Simulator window reported in `status.ui_automation.screen.simulator_window`.
 - Use `flutterctl ios-map` to inspect the current mapping estimate before converting inspected rectangles into coordinate taps.
-- Coordinate taps require the host Simulator window to be visible and unminimized. If `status.ui_automation.screen` reports an error, coordinate taps should be treated as unavailable.
+- Keep the selected device's window visible, unminimized, and focused for input. If `status.ui_automation.screen` reports that no window matches the selected device, display that device and recheck status. Do not send input to a different window.
 - `tap --key` uses Flutter VM-service semantics identifiers and defaults to the matched semantics rect center after mapping it into the visible host Simulator window.
 - `tap --text` uses Flutter inspector selectors, widget screenshot matching when available, and the same mapped rectangle-center fallback.
 - `type` sends host keystrokes to the currently focused control in the Simulator. Focus a text field first; the command does not choose a target by selector.
 - After tapping a text field on iOS, wait briefly before typing so the keyboard and focused input are ready.
 - The keystroke typing backend avoids the iOS paste permission prompt, but may be less suitable for long text or unusual characters than a future paste-based implementation.
-- `press` sends a focused key event to the host Simulator process. This is intended for keys such as `enter`, `tab`, `backspace`, and arrow keys.
+- `press` sends a focused key event to the selected device window's verified host process. This is intended for keys such as `enter`, `tab`, `backspace`, and arrow keys.
 - `scroll` approximates vertical scrolling with focused key dispatch. `--move top` sends `home`, `--move up` sends `pageup`, and `--move down` sends `pagedown`. This is not pixel-accurate.
-- With multiple booted iOS Simulators, launch or attach with an explicit device id. The bridge uses the selected device id for native screenshot probes and prefers the visible Simulator window whose title matches the selected Flutter device name.
+- With multiple booted iOS Simulators, launch or attach with an explicit device UUID. The bridge uses that UUID for native screenshot probes and requires a unique matching window for input. It does not fall back to the frontmost device.
 - `flutterctl ios-map` is an iOS Simulator diagnostic. It reports native screenshot size, selected Simulator window bounds, host-window screenshot dimensions, sampled device-content match, host Simulator Accessibility frames when available, Flutter inspector root size, and coordinate estimates. On non-iOS-Simulator targets it returns `UNSUPPORTED_TARGET`.
 - Current research points to XCTest/XCUI gestures as Apple's supported automation surface for precise swipes/drags; `simctl` exposes screenshot/video and simulator UI settings but no verified direct scroll primitive in the bridge probes.
 

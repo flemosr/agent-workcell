@@ -2554,6 +2554,60 @@ class BridgeHttpUiTests(unittest.TestCase):
         payload = json.loads(ctx.exception.read().decode())
         self.assertIn("Provide 'device' in request body", payload["error"])
 
+    def test_attach_waits_for_vm_service_and_can_be_cancelled_and_retried(self):
+        # Drive the real HTTP handlers and reader with a child process whose
+        # VM service announcement is controlled by the test.
+        flutter = pathlib.Path(self.tmpdir.name) / "flutter"
+        flutter.write_text(
+            "#!/usr/bin/env python3\n"
+            "import sys\n"
+            "print('Waiting for a connection from Flutter on iPhone 15...', flush=True)\n"
+            "for line in sys.stdin:\n"
+            "    if line == 'q\\n':\n"
+            "        break\n"
+            "    if line == 'connect\\n':\n"
+            "        print('A Dart VM Service on iPhone 15 is available at: "
+            "http://127.0.0.1:8181/test/', flush=True)\n",
+            encoding="utf-8",
+        )
+        flutter.chmod(0o755)
+        self.state.flutter_path = str(flutter)
+        self.state.update_devices_cache([ios_device()])
+        self.state._tools_cache["ios-simulator"] = {"xcrun": True}
+        self.addCleanup(bridge.stop_subprocess, self.state)
+        ctl = flutterctl.FlutterCtl(bridge_url=self.base_url)
+        ctl.token = "secret"
+
+        started = ctl.attach(device="8F0F")
+        self.assertEqual(started["status"], "attaching")
+        self.assertIn("Start or relaunch the debug app", started["message"])
+        waiting = ctl.status()
+        self.assertEqual(waiting["status"], "attaching")
+        self.assertIsNone(waiting["vm_service_url"])
+        self.assertFalse(waiting["ui_automation"]["ready"])
+        self.assertEqual(ctl.inspect(key="example")["code"], "UI_NOT_READY")
+        for send_command in (ctl.hot_reload, ctl.hot_restart):
+            self.assertIn("flutterctl detach", send_command()["error"])
+
+        self.assertEqual(ctl.detach()["status"], "idle")
+        self.assertEqual(ctl.attach(device="8F0F")["status"], "attaching")
+        self.assertEqual(ctl.status()["status"], "attaching")
+        # Do not make native window probes for the simulated connection.
+        self.state._tools_cache["ios-simulator"] = {"xcrun": False}
+        with self.state.subprocess_lock:
+            self.state.process.stdin.write("connect\n")
+            self.state.process.stdin.flush()
+
+        deadline = time.monotonic() + 5
+        while (status := ctl.status())["status"] == "attaching":
+            if time.monotonic() >= deadline:
+                break
+            time.sleep(0.01)
+        self.assertEqual(status["status"], "attached", ctl.logs())
+        self.assertEqual(status["vm_service_url"], "http://127.0.0.1:8181/test/")
+        self.assertEqual(status["device_id"], "8F0F")
+        self.assertEqual(ctl.hot_reload()["status"], "attached")
+
     def test_ios_coordinate_map_rejects_non_ios_target(self):
         req = self.get_request("/ios-coordinate-map")
 

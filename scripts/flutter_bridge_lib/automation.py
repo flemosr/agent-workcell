@@ -13,7 +13,7 @@ Endpoints:
     GET    /status       - Bridge status (auth required)
     GET    /devices      - List available devices (auth required)
     POST   /launch       - Launch Flutter app (auth required)
-    POST   /attach       - Attach to running Flutter app (auth required)
+    POST   /attach       - Start waiting to attach to a Flutter app (auth required)
     POST   /detach       - Detach/stop Flutter app (auth required)
     POST   /hot-reload   - Hot reload (auth required)
     POST   /hot-restart  - Hot restart (auth required)
@@ -94,7 +94,6 @@ class BridgeState:
         self.vm_service_url = None
         self._status = "idle"
         self._status_message = ""
-        self.stop_event = threading.Event()
         self._cache_lock = threading.Lock()
         self._devices_cache = None
         self._devices_cache_time = 0
@@ -111,16 +110,18 @@ class BridgeState:
         self._status = value
 
     def to_status_dict(self):
-        return {
-            "status": self._status,
-            "subprocess_type": self.subprocess_type,
-            "vm_service_url": self.vm_service_url,
-            "device_id": self.device_id,
-            "app_name": self.app_name,
-            "message": self._status_message,
-            "screenshot": self.screenshot_status(),
-            "ui_automation": self.ui_automation_status(),
-        }
+        with self.subprocess_lock:
+            status = {
+                "status": self._status,
+                "subprocess_type": self.subprocess_type,
+                "vm_service_url": self.vm_service_url,
+                "device_id": self.device_id,
+                "app_name": self.app_name,
+                "message": self._status_message,
+            }
+        status["screenshot"] = self.screenshot_status()
+        status["ui_automation"] = self.ui_automation_status()
+        return status
 
     def add_log(self, line):
         self.log_buffer.append(line)
@@ -4219,6 +4220,9 @@ def build_ui_automation_status(
     if not has_process:
         reason = "No Flutter app process is running under the bridge"
         ready = False
+    elif bridge_status == "attaching":
+        reason = "Flutter attach is waiting for the Dart VM service"
+        ready = False
     elif not has_vm_service or bridge_status == "launching":
         reason = "Flutter process exists, but UI automation is not ready yet"
         ready = False
@@ -4582,27 +4586,27 @@ def ensure_host_package_metadata(state, reason):
 
 def _reader_thread(state, proc):
     """Read and buffer stdout from the Flutter subprocess."""
-    vm_patterns = [
-        re.compile(
-            r'(?:A\s+)?(?:Observatory|Dart VM Service|VM Service)'
-            r'(?: debugger and profiler)?(?: on .+?)?'
-            r' is available at:?\s+(https?://[^\s]+)',
-            re.IGNORECASE,
-        ),
-    ]
+    vm_pattern = re.compile(
+        r'(?:A\s+)?(?:Observatory|Dart VM Service|VM Service)'
+        r'(?: debugger and profiler)?(?: on .+?)?'
+        r' is available at:?\s+(https?://[^\s]+)',
+        re.IGNORECASE,
+    )
 
     try:
-        for line in iter(proc.stdout.readline, ''):
-            if state.stop_event.is_set():
-                break
-            line = line.rstrip('\n\r')
-            state.add_log(line)
-
-            if state.vm_service_url is None:
-                for pat in vm_patterns:
-                    m = pat.search(line)
-                    if m:
-                        state.vm_service_url = m.group(1)
+        with proc.stdout:
+            for line in proc.stdout:
+                line = line.rstrip('\n\r')
+                with state.subprocess_lock:
+                    # A cancelled attach must not update its replacement's state.
+                    if state.process is not proc:
+                        return
+                    state.add_log(line)
+                    if state.vm_service_url is not None:
+                        continue
+                    match = vm_pattern.search(line)
+                    if match:
+                        state.vm_service_url = match.group(1)
                         state.add_log(
                             f"[BRIDGE] Detected VM service URL: {state.vm_service_url}"
                         )
@@ -4612,36 +4616,31 @@ def _reader_thread(state, proc):
                         elif state.subprocess_type == "attach":
                             state.status = "attached"
                             state._status_message = "Flutter attach is active"
-                        break
 
         returncode = proc.wait()
-        if not state.stop_event.is_set():
-            previous_subprocess_type = state.subprocess_type
-            state.add_log(
-                f"[BRIDGE] Flutter process exited with code {returncode}"
-            )
+        with state.subprocess_lock:
+            if state.process is not proc:
+                return
+            state.add_log(f"[BRIDGE] Flutter process exited with code {returncode}")
             if returncode == 0:
                 state.status = "idle"
                 state._status_message = "Flutter process exited"
             else:
                 state.status = "error"
-                if state.vm_service_url is None:
-                    state._status_message = (
-                        f"Flutter {previous_subprocess_type or 'process'} "
-                        f"exited with code {returncode} before the VM service "
-                        "became available. Check flutterctl logs for details."
-                    )
-                else:
-                    state._status_message = (
-                        f"Flutter {previous_subprocess_type or 'process'} "
-                        f"exited with code {returncode}. Check flutterctl "
-                        "logs for details."
-                    )
+                stage = (
+                    "" if state.vm_service_url else " before the VM service became available"
+                )
+                state._status_message = (
+                    f"Flutter {state.subprocess_type} exited with code {returncode}"
+                    f"{stage}. Check flutterctl logs for details."
+                )
             state.subprocess_type = None
             state.process = None
             state.vm_service_url = None
     except Exception as e:
-        if not state.stop_event.is_set():
+        with state.subprocess_lock:
+            if state.process is not proc:
+                return
             state.add_log(f"[BRIDGE] Error reading subprocess output: {e}")
             state.status = "error"
             state._status_message = f"Error reading Flutter process output: {e}"
@@ -4649,9 +4648,11 @@ def _reader_thread(state, proc):
             state.process = None
             state.vm_service_url = None
     finally:
-        with state.subprocess_lock:
-            if state.process is not None:
-                state.process = None
+        if proc.stdin:
+            try:
+                proc.stdin.close()
+            except OSError:
+                pass
 
 
 def start_subprocess(state, mode, device_id):
@@ -4686,11 +4687,22 @@ def start_subprocess(state, mode, device_id):
 
         state.add_log(f"[BRIDGE] Running: {' '.join(cmd)}")
 
-        try:
-            state.status = "launching"
-            state._status_message = (
-                f"Flutter {mode} starting for device {device_id or 'default'}"
+        device_label = device_id or "default"
+        if mode == "attach":
+            status = "attaching"
+            message = (
+                f"Waiting for the Dart VM service on device {device_label}. "
+                "Start or relaunch the debug app on that device. "
+                "Check flutterctl status and flutterctl logs; "
+                "use flutterctl detach to cancel."
             )
+        else:
+            status = "launching"
+            message = f"Flutter run started for device {device_label}"
+
+        try:
+            state.status = status
+            state._status_message = message
             state.subprocess_type = mode
             state.device_id = device_id
             state.vm_service_url = None
@@ -4703,7 +4715,7 @@ def start_subprocess(state, mode, device_id):
                 stderr=subprocess.STDOUT,
                 text=True,
                 bufsize=1,
-                preexec_fn=os.setsid if hasattr(os, 'setsid') else None,
+                start_new_session=(os.name == "posix"),
             )
             state.process = proc
 
@@ -4714,11 +4726,7 @@ def start_subprocess(state, mode, device_id):
             )
             reader.start()
 
-            return {
-                "status": "launching",
-                "subprocess_type": mode,
-                "message": f"Flutter {mode} started for device {device_id or 'default'}",
-            }
+            return {"status": status, "subprocess_type": mode, "message": message}
         except Exception as e:
             state.status = "error"
             state.subprocess_type = None
@@ -4735,7 +4743,6 @@ def stop_subprocess(state):
             return {"status": "idle", "message": "No Flutter process running"}
 
         state.add_log("[BRIDGE] Stopping Flutter process...")
-        state.stop_event.set()
 
         try:
             if state.process.stdin:
@@ -4780,7 +4787,6 @@ def stop_subprocess(state):
             state.vm_service_url = None
             state.status = "idle"
             state._status_message = "Flutter process stopped"
-            state.stop_event.clear()
             state.add_log("[BRIDGE] Flutter process stopped")
 
         return {"status": "idle", "message": "Flutter process stopped"}
@@ -4791,6 +4797,8 @@ def send_key_to_subprocess(state, key):
     with state.subprocess_lock:
         if state.process is None or state.process.poll() is not None:
             return {"error": "No Flutter process running"}
+        if state.status == "attaching":
+            return {"error": state._status_message}
 
         try:
             reason = "hot reload" if key == "r" else "hot restart"
@@ -5179,13 +5187,11 @@ class FlutterBridgeHandler(BaseHTTPRequestHandler):
     def _shutdown_bridge(self):
         time.sleep(0.5)
         stop_subprocess(self.bridge_state)
-        self.bridge_state.stop_event.set()
         os._exit(0)
 
     def _restart_bridge(self):
         time.sleep(0.5)
         stop_subprocess(self.bridge_state)
-        self.bridge_state.stop_event.set()
         try:
             self.server.server_close()
         except Exception:
