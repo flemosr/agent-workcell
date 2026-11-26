@@ -313,8 +313,8 @@ def main():
     scroll_parser.add_argument(
         "--move", required=True, choices=["top", "up", "down"],
         help=(
-            "Scroll movement: top sends home, up sends pageup, "
-            "down sends pagedown"
+            "Send Home (top), Page Up (up), or Page Down (down). "
+            "The focused app may ignore the key; top does not guarantee scrolling."
         ),
     )
 

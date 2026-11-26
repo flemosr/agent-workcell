@@ -273,8 +273,8 @@ On iOS Simulator:
 
 On macOS desktop:
 
-- Coordinate taps use `app-window-points`; `x=0,y=0` is the top-left of the Flutter app window reported in `status.ui_automation.screen`.
-- `scroll` approximates scrolling with keyboard dispatch. `--move top` sends `home`, `--move up` sends `pageup`, and `--move down` sends `pagedown`; it is not pixel-accurate.
+- Coordinate taps use `app-window-points`; `x=0,y=0` is the top-left of the Flutter app window reported in `status.ui_automation.screen`. Keep that window visible and unobstructed. Success reports mouse-event dispatch, not a widget response. Verify the expected UI change and recheck the target before retrying a missed tap.
+- `scroll` dispatches keys; the focused app decides how to handle them. `--move top` sends Home, which may leave a Flutter list unchanged. `--move up` sends Page Up, and `--move down` sends Page Down. If Home does not move the list, try Page Up on the intended scrollable and check which content is visible after each step.
 - Inspect, wait, and `tap --key` use Flutter VM-service semantics identifiers. If `inspect --key` returns no matches and the semantics dump says semantics are not generated, enable semantics in the app or turn on a host assistive technology before relying on key selectors.
 - Text selectors use host Accessibility plus Flutter inspector previews and selected tooltip labels when a VM service is available.
 

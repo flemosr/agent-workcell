@@ -217,6 +217,15 @@ Semantics(
 )
 ```
 
+On macOS desktop, `flutterctl scroll` dispatches keyboard shortcuts to the app. `--move top` sends
+Home; it does not guarantee a jump to the top. A Flutter list may handle Page Up and Page Down but
+ignore Home. If Home does not move the list, focus the intended scrollable, try `--move up`, and
+check the visible content after each step.
+
+A successful coordinate tap reports mouse-event dispatch, not that the intended control responded.
+Keep the app window visible and unobstructed. If the UI does not change, recheck the window and the
+target bounds with `flutterctl inspect` or a screenshot before retrying.
+
 Screenshots are supported when a Flutter app is running under the bridge. Mobile targets use
 Flutter's device screenshot support. On macOS desktop, screenshots capture only the Flutter app
 window; if the window cannot be found or macOS Screen Recording permission blocks capture, the
