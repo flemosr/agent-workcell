@@ -259,7 +259,7 @@ On iOS Simulator:
 - Selector taps map Flutter logical rectangles to `simulator-window-points` at action time. For `--key` selectors, the bridge composes ancestor semantics offsets so descendants in overlays, dialogs, and bottom sheets are reported in the same root coordinate space as top-level controls.
 - `tap --x --y` uses `simulator-window-points`; `x=0,y=0` is the top-left of the selected device's visible Device Hub or Simulator window reported in `status.ui_automation.screen.simulator_window`.
 - Use `flutterctl ios-map` to inspect the current mapping estimate before converting inspected rectangles into coordinate taps.
-- Keep the selected device's window visible, unminimized, and focused for input. If `status.ui_automation.screen` reports that no window matches the selected device, display that device and recheck status. Do not send input to a different window.
+- Keep the selected device visible, unminimized, and focused throughout the input command. Do not switch devices during dispatch: window verification and event delivery are separate operations. If `status.ui_automation.screen` reports no matching window, display the selected device and recheck status.
 - `tap --key` uses Flutter VM-service semantics identifiers and defaults to the matched semantics rect center after mapping it into the visible host Simulator window.
 - `tap --text` uses Flutter inspector selectors, widget screenshot matching when available, and the same mapped rectangle-center fallback.
 - `type` sends host keystrokes to the currently focused control in the Simulator. Focus a text field first; the command does not choose a target by selector.

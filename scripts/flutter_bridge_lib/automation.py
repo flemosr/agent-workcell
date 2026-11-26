@@ -366,14 +366,24 @@ def _ios_applescript_window_geometry(window, reference):
     )
 
 
+def _ios_activate_keyboard_window(window):
+    return _run_osascript(
+        'tell application "System Events"\n'
+        + _ios_applescript_process(window)
+        + "set frontmost of targetProcess to true\n"
+        "delay 0.1\n"
+        "end tell"
+    )
+
+
 def _macos_targeted_script(app_name, command, *, window=None):
     if window is not None:
+        # The caller has just revalidated the device title after activation.
+        # Do not activate again: that could change the foreground window.
         return (
             'tell application "System Events"\n'
             + _ios_applescript_process(window)
-            + "set frontmost of targetProcess to true\n"
-            "delay 0.1\n"
-            'if not (exists front window of targetProcess) then '
+            + 'if not (exists front window of targetProcess) then '
             'error "Focus the selected simulator window"\n'
             "set targetWindow to front window of targetProcess\n"
             f"if not ({_ios_applescript_window_geometry(window, 'targetWindow')}) then "
@@ -2179,13 +2189,6 @@ def _select_ios_simulator_window(candidates, booted_devices, device_id):
 def _ios_first_simulator_window(device_id=None):
     if not device_id:
         return None, "the selected simulator UUID is unavailable"
-    windows = _ios_simulator_window_candidates()
-    if "error" in windows:
-        return None, windows["error"]
-    candidates = windows.get("candidates") or []
-    if not candidates:
-        return None, "no visible Device Hub or Simulator window found"
-
     try:
         result = subprocess.run(
             ["xcrun", "simctl", "list", "devices", "booted", "--json"],
@@ -2195,6 +2198,14 @@ def _ios_first_simulator_window(device_id=None):
             device for devices in json.loads(result.stdout)["devices"].values()
             for device in devices if device.get("state") == "Booted"
         ]
+        # Read the visible title after the slower simctl query. Device Hub can
+        # switch its displayed device without moving or recreating the window.
+        windows = _ios_simulator_window_candidates()
+        if "error" in windows:
+            return None, windows["error"]
+        candidates = windows.get("candidates") or []
+        if not candidates:
+            return None, "no visible Device Hub or Simulator window found"
         return _select_ios_simulator_window(candidates, booted_devices, device_id)
     except (OSError, subprocess.SubprocessError, ValueError, KeyError, TypeError,
             AttributeError):
@@ -2878,6 +2889,17 @@ def _ios_simulator_dispatch(action, parsed, vm_service_url=None, device_id=None)
         window, error = _ios_first_simulator_window(device_id)
         if error:
             return bridge_error(f"Simulator window unavailable: {error}", "UNSUPPORTED_TARGET"), 501
+        error = _ios_activate_keyboard_window(window)
+        if error:
+            return error, _ui_backend_status(error)
+        current, resolution_error = _ios_first_simulator_window(device_id)
+        if resolution_error or current != window:
+            detail = resolution_error or "the selected window changed"
+            return bridge_error(
+                f"Simulator keyboard target changed after activation: {detail}. "
+                "Keep the selected device visible and retry.",
+                "BACKEND_ERROR",
+            ), 500
         if action == "type":
             result = _ios_type_text(parsed["text"], window)
         elif action == "press":

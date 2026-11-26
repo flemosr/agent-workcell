@@ -162,7 +162,8 @@ flutterctl status
 Use the UUID, especially with multiple booted devices; `--device ios` is not a platform selector.
 For bridge input, display the selected device in Device Hub or Simulator and keep its window visible
 and focused. Check `status.ui_automation.actions` before sending input. The bridge does not fall
-back to another visible device when the selected window cannot be verified.
+back to another visible device when the selected window cannot be verified. Do not switch devices
+during an input command: window verification and event delivery are separate operations.
 
 ## Attach to an external debug app
 

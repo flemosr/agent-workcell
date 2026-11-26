@@ -1670,6 +1670,8 @@ SemanticsNode#0
         with mock.patch.object(
             bridge_ios, "_ios_first_simulator_window", return_value=(window, None)
         ), mock.patch.object(
+            bridge_ios, "_ios_activate_keyboard_window", return_value=None
+        ), mock.patch.object(
             bridge_ios, "_ios_type_text", return_value={"action": "type"}
         ) as type_text, mock.patch.object(
             bridge_ios, "_ios_press_key", return_value={"action": "press"}
@@ -1693,6 +1695,8 @@ SemanticsNode#0
         with mock.patch.object(
             bridge_ios, "_ios_first_simulator_window", return_value=(window, None)
         ), mock.patch.object(
+            bridge_ios, "_ios_activate_keyboard_window", return_value=None
+        ), mock.patch.object(
             bridge_ios,
             "_ios_press_key",
             return_value={"action": "press", "key": "pagedown"},
@@ -1715,6 +1719,8 @@ SemanticsNode#0
         with mock.patch.object(
             bridge_ios, "_ios_first_simulator_window", return_value=(window, None)
         ), mock.patch.object(
+            bridge_ios, "_ios_activate_keyboard_window", return_value=None
+        ), mock.patch.object(
             bridge_ios,
             "_ios_press_key",
             return_value={"error": "osascript failed", "code": "BACKEND_ERROR"},
@@ -1725,6 +1731,42 @@ SemanticsNode#0
 
         self.assertEqual(status, 500)
         self.assertEqual(result["code"], "BACKEND_ERROR")
+
+    def test_ios_keyboard_refuses_devicehub_switch_after_activation(self):
+        # Device Hub can reuse the same CG window ID, PID and frame for another
+        # booted device. Only the displayed title changes during activation.
+        device_list = {"devices": {"iOS": [
+            {"udid": "8F0F", "name": "iPhone 17e", "state": "Booted"},
+            {"udid": "8F10", "name": "iPhone 17 Pro", "state": "Booted"},
+        ]}}
+        for action, parsed in (
+            ("type", {"text": "hello"}),
+            ("press", {"key": "enter"}),
+            ("scroll", {"move": "down"}),
+        ):
+            window = {
+                "pid": 123, "window_id": 42, "owner_name": "Device Hub",
+                "name": "iPhone 17e", "layer": 0, "onscreen": True, "alpha": 1,
+                "bounds": (100, 200, 882, 800),
+            }
+
+            def activate(_window):
+                window["name"] = "iPhone 17 Pro"
+
+            with self.subTest(action=action), mock.patch.object(
+                bridge.subprocess, "run",
+                return_value=subprocess_result(stdout=json.dumps(device_list)),
+            ), mock.patch.object(
+                bridge_ios, "_macos_coregraphics_windows", return_value=[window],
+            ), mock.patch.object(
+                bridge_ios, "_ios_activate_keyboard_window", side_effect=activate,
+            ) as activation, mock.patch.object(bridge_ios, "_run_osascript") as send:
+                result, status = bridge._ios_simulator_dispatch(action, parsed, device_id="8F0F")
+
+            activation.assert_called_once()
+            self.assertEqual(status, 500)
+            self.assertEqual(result["code"], "BACKEND_ERROR")
+            send.assert_not_called()
 
     def test_ios_tap_key_prefers_semantics_identifier_rect(self):
         semantics_snapshot = logical_snapshot(402, 874, [{
