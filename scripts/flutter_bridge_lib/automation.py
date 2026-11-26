@@ -217,7 +217,7 @@ class BridgeState:
         elif status["ready"] and target["backend"] == "ios-simulator":
             device = target.get("device") or {}
             status["screen"] = _ios_simulator_screen_metadata(
-                device_name=device.get("name")
+                device_id=device.get("id") or self.device_id
             )
             _disable_ios_window_dependent_actions_when_unavailable(status)
             _disable_ios_host_keyboard_actions_when_unavailable(status)
@@ -339,7 +339,49 @@ def _escape_applescript_string(text):
     ).replace("\n", "\\n")
 
 
-def _macos_targeted_script(app_name, command):
+# CoreGraphics owner names and the corresponding Apple application identities.
+_IOS_WINDOW_APP_IDS = {
+    "Simulator": "com.apple.iphonesimulator",
+    "Device Hub": "com.apple.dt.Devices",
+}
+
+
+def _ios_applescript_process(window):
+    app_id = _IOS_WINDOW_APP_IDS[window["owner_name"]]
+    return (
+        f"set targetProcess to first application process whose unix id is "
+        f"{int(window['pid'])}\n"
+        f'if bundle identifier of targetProcess is not "{app_id}" then '
+        'error "Simulator window owner changed"\n'
+    )
+
+
+def _ios_applescript_window_geometry(window, reference):
+    bounds = window["bounds"]
+    x, y, width, height = (bounds[key] for key in ("x", "y", "width", "height"))
+    return (
+        f"position of {reference} is {{{x}, {y}}} and "
+        f"size of {reference} is {{{width}, {height}}}"
+    )
+
+
+def _macos_targeted_script(app_name, command, *, window=None):
+    if window is not None:
+        return (
+            'tell application "System Events"\n'
+            + _ios_applescript_process(window)
+            + "set frontmost of targetProcess to true\n"
+            "delay 0.1\n"
+            'if not (exists front window of targetProcess) then '
+            'error "Focus the selected simulator window"\n'
+            "set targetWindow to front window of targetProcess\n"
+            f"if not ({_ios_applescript_window_geometry(window, 'targetWindow')}) then "
+            'error "Focus the selected simulator window"\n'
+            'if frontmost of targetProcess is not true then '
+            'error "The selected simulator is not frontmost"\n'
+            f"{command}\n"
+            "end tell"
+        )
     return (
         f"tell application \"System Events\"\n"
         f"set frontmost of process "
@@ -388,7 +430,7 @@ def _run_osascript_capture(script, timeout=10):
         )
 
 
-def _macos_press(app_name, key):
+def _macos_press(app_name, key, *, window=None):
     parts = key.split("+")
     modifiers = parts[:-1]
     base = parts[-1]
@@ -412,26 +454,26 @@ def _macos_press(app_name, key):
                 f"keystroke \"{_escape_applescript_string(base)}\""
             )
 
-    script = _macos_targeted_script(app_name, command)
+    script = _macos_targeted_script(app_name, command, window=window)
     error = _run_osascript(script)
     if error:
         return error
     return {"action": "press", "key": key}
 
 
-def _macos_type(app_name, text):
+def _macos_type(app_name, text, *, window=None):
     command = (
         f"keystroke \"{_escape_applescript_string(text)}\""
     )
-    script = _macos_targeted_script(app_name, command)
+    script = _macos_targeted_script(app_name, command, window=window)
     error = _run_osascript(script)
     if error:
         return error
     return {"action": "type"}
 
 
-def _ios_type_text(text):
-    result = _macos_type("Simulator", text)
+def _ios_type_text(text, window):
+    result = _macos_type(window["owner_name"], text, window=window)
     if "error" in result:
         return result
     return {
@@ -441,8 +483,8 @@ def _ios_type_text(text):
     }
 
 
-def _ios_press_key(key):
-    result = _macos_press("Simulator", key)
+def _ios_press_key(key, window):
+    result = _macos_press(window["owner_name"], key, window=window)
     if "error" in result:
         return result
     return {
@@ -452,8 +494,26 @@ def _ios_press_key(key):
     }
 
 
-def _macos_inspect_script(app_name):
-    escaped_app = _escape_applescript_string(app_name)
+def _macos_inspect_script(app_name, *, window=None):
+    if window is None:
+        process_setup = (
+            f'set targetProcess to process "{_escape_applescript_string(app_name)}"\n'
+            "set frontmost of targetProcess to true\n"
+            "delay 0.1\n"
+            "set targetWindows to windows of targetProcess"
+        )
+    else:
+        process_setup = (
+            _ios_applescript_process(window)
+            + "set targetWindows to {}\n"
+            "repeat with candidateWindow in windows of targetProcess\n"
+            f"if {_ios_applescript_window_geometry(window, 'candidateWindow')} then\n"
+            "set end of targetWindows to contents of candidateWindow\n"
+            "end if\n"
+            "end repeat\n"
+            'if (count of targetWindows) is not 1 then '
+            'error "Cannot identify the selected simulator accessibility window"'
+        )
     return f'''
 on replaceText(findText, replaceTextValue, sourceText)
     set oldDelimiters to AppleScript's text item delimiters
@@ -525,11 +585,9 @@ on emitElement(uiElement)
 end emitElement
 
 tell application "System Events"
-    set targetProcess to process "{escaped_app}"
-    set frontmost of targetProcess to true
-    delay 0.1
+    {process_setup}
     set outputLines to {{}}
-    repeat with targetWindow in windows of targetProcess
+    repeat with targetWindow in targetWindows
         set outputLines to outputLines & {{my emitElement(targetWindow)}}
         try
             set elementList to entire contents of targetWindow
@@ -1634,8 +1692,7 @@ def _macos_tap_key(app_name, key, vm_service_url=None):
 
 
 def _ios_tap_logical_element(
-        element, root_size, *, method, selector, value, device_id=None,
-        device_name=None):
+        element, root_size, *, method, selector, value, device_id=None):
     if not root_size:
         return bridge_error(
             "Flutter semantics root size is unavailable",
@@ -1658,7 +1715,7 @@ def _ios_tap_logical_element(
             **{selector: value},
         )
 
-    window, window_error = _ios_first_simulator_window(device_name=device_name)
+    window, window_error = _ios_first_simulator_window(device_id)
     if window_error:
         return bridge_error(
             f"Failed to get Simulator window: {window_error}",
@@ -1679,10 +1736,15 @@ def _ios_tap_logical_element(
         )
 
     score = _content_match_score(content_match)
-    if (
-        not _content_match_plausible_for_root(content_match, root_size)
-        or (score is not None and score > 10)
+    plausible = _content_match_plausible_for_root(content_match, root_size, window)
+    if window.get("owner_name") == "Device Hub" and (
+        not plausible or score is None or score > 10
     ):
+        return bridge_error(
+            "Cannot locate device content reliably inside the Device Hub window",
+            "BACKEND_ERROR", **{selector: value},
+        )
+    if not plausible or (score is not None and score > 10):
         bounds = window.get("bounds") or {}
         try:
             scale_x = float(bounds["width"]) / root_size["width"]
@@ -1702,7 +1764,7 @@ def _ios_tap_logical_element(
         x = float(matched_rect["x"]) + center["x"] * scale_x
         y = float(matched_rect["y"]) + center["y"] * scale_y
 
-    tapped = _ios_tap_coordinates(x, y, device_name=device_name)
+    tapped = _ios_tap_coordinates(x, y, device_id=device_id, mapped_window=window)
     if "error" in tapped:
         return tapped
 
@@ -1720,8 +1782,7 @@ def _ios_tap_logical_element(
     }
 
 
-def _ios_tap_semantics_identifier(
-        identifier, vm_service_url=None, device_id=None, device_name=None):
+def _ios_tap_semantics_identifier(identifier, vm_service_url=None, device_id=None):
     semantics_snapshot, semantics_error = _flutter_semantics_snapshot(
         vm_service_url
     )
@@ -1755,18 +1816,15 @@ def _ios_tap_semantics_identifier(
         selector="key",
         value=identifier,
         device_id=device_id,
-        device_name=device_name,
     ), None
 
 
-def _ios_tap_selector(selector, value, vm_service_url=None, device_id=None,
-                      device_name=None):
+def _ios_tap_selector(selector, value, vm_service_url=None, device_id=None):
     if selector == "key":
         semantics_result, semantics_error = _ios_tap_semantics_identifier(
             value,
             vm_service_url=vm_service_url,
             device_id=device_id,
-            device_name=device_name,
         )
         if semantics_result:
             return semantics_result
@@ -1844,7 +1902,7 @@ def _ios_tap_selector(selector, value, vm_service_url=None, device_id=None,
             **{selector: value},
         )
 
-    window, window_error = _ios_first_simulator_window(device_name=device_name)
+    window, window_error = _ios_first_simulator_window(device_id)
     if window_error:
         return bridge_error(
             f"Failed to get Simulator window: {window_error}",
@@ -1862,6 +1920,15 @@ def _ios_tap_selector(selector, value, vm_service_url=None, device_id=None,
             str(content_match.get("error") or "no content match"),
             "BACKEND_ERROR",
             **{selector: value},
+        )
+    score = _content_match_score(content_match)
+    if window.get("owner_name") == "Device Hub" and (
+        not _content_match_plausible_for_root(content_match, root_size, window)
+        or score is None or score > 10
+    ):
+        return bridge_error(
+            "Cannot locate device content reliably inside the Device Hub window",
+            "BACKEND_ERROR", **{selector: value},
         )
 
     center = _rect_center(element["rect"])
@@ -1971,7 +2038,7 @@ def _ios_tap_selector(selector, value, vm_service_url=None, device_id=None,
             key=value,
             image_match_error=detail,
         )
-    tapped = _ios_tap_coordinates(x, y, device_name=device_name)
+    tapped = _ios_tap_coordinates(x, y, device_id=device_id, mapped_window=window)
     if "error" in tapped:
         return tapped
 
@@ -2075,39 +2142,66 @@ def _normalize_device_title(value):
     return re.sub(r"\s+", " ", str(value or "").strip().lower())
 
 
-def _ios_first_simulator_window(device_name=None):
+def _select_ios_simulator_window(candidates, booted_devices, device_id):
+    selected = next((device for device in booted_devices
+                     if device.get("udid", "").lower() == device_id.lower()), None)
+    if selected is None:
+        return None, "the selected simulator UUID is not booted"
+    device_name = selected.get("name")
+    normalized_name = _normalize_device_title(device_name)
+    if not normalized_name:
+        return None, "the selected simulator has no device name"
+    if sum(_normalize_device_title(device.get("name")) == normalized_name
+           for device in booted_devices) != 1:
+        return None, f"multiple booted simulators are named '{device_name}'"
+
+    matches = []
+    for candidate in candidates:
+        title = _normalize_device_title(candidate.get("name"))
+        if candidate.get("owner_name") == "Simulator":
+            # Legacy Simulator may append an OS version to the device name.
+            title = re.sub(r"\s+(?:[-–—]\s+ios\s+[\d.]+|\(ios\s+[\d.]+\))$", "", title)
+        if title == normalized_name:
+            matches.append(candidate)
+    if len(matches) != 1:
+        reason = "multiple visible Simulator windows match" if matches else "no visible Simulator window matched"
+        return None, f"{reason} device '{device_name}'"
+    window = matches[0]
+    # Keyboard routing verifies the focused AX window by process and frame.
+    # Refuse frames that could identify two windows in the same process.
+    if any(candidate is not window and candidate.get("pid") == window.get("pid")
+           and candidate.get("bounds") == window.get("bounds") for candidate in candidates):
+        return None, f"multiple windows share the selected simulator's frame for '{device_name}'"
+    return {**window, "selection": "device-name-match"}, None
+
+
+def _ios_first_simulator_window(device_id=None):
+    if not device_id:
+        return None, "the selected simulator UUID is unavailable"
     windows = _ios_simulator_window_candidates()
     if "error" in windows:
         return None, windows["error"]
     candidates = windows.get("candidates") or []
     if not candidates:
-        return None, "no visible Simulator window found"
+        return None, "no visible Device Hub or Simulator window found"
 
-    normalized_name = _normalize_device_title(device_name)
-    if normalized_name:
-        for candidate in candidates:
-            title = _normalize_device_title(candidate.get("name"))
-            if title and (title == normalized_name or normalized_name in title):
-                candidate = dict(candidate)
-                candidate["selection"] = "device-name-match"
-                return candidate, None
-        if len(candidates) > 1:
-            return (
-                None,
-                f"no visible Simulator window matched device '{device_name}'",
-            )
-
-    if len(candidates) == 1:
-        candidate = dict(candidates[0])
-        candidate["selection"] = (
-            "single-window-fallback" if normalized_name else "largest-window"
+    try:
+        result = subprocess.run(
+            ["xcrun", "simctl", "list", "devices", "booted", "--json"],
+            capture_output=True, text=True, timeout=5, check=True,
         )
-        return candidate, None
-    return candidates[0], None
+        booted_devices = [
+            device for devices in json.loads(result.stdout)["devices"].values()
+            for device in devices if device.get("state") == "Booted"
+        ]
+        return _select_ios_simulator_window(candidates, booted_devices, device_id)
+    except (OSError, subprocess.SubprocessError, ValueError, KeyError, TypeError,
+            AttributeError):
+        return None, "could not verify the selected simulator against booted devices"
 
 
-def _ios_simulator_screen_metadata(device_name=None):
-    window, error = _ios_first_simulator_window(device_name=device_name)
+def _ios_simulator_screen_metadata(device_id=None):
+    window, error = _ios_first_simulator_window(device_id)
     if error:
         return {"error": error}
     return {"simulator_window": window}
@@ -2163,16 +2257,15 @@ def _ios_coordinate_map_element(
     return mapped
 
 
-def _ios_simulator_accessibility_snapshot(device_name=None):
-    window, window_error = _ios_first_simulator_window(
-        device_name=device_name
-    )
-    if window_error:
-        return {"error": window_error}
+def _ios_simulator_accessibility_snapshot(window):
+    if not window:
+        return {"error": "the selected simulator window is unavailable"}
     if not shutil.which("osascript"):
         return {"error": "osascript is not available on the host PATH"}
 
-    stdout, error = _run_osascript_capture(_macos_inspect_script("Simulator"))
+    stdout, error = _run_osascript_capture(
+        _macos_inspect_script(window["owner_name"], window=window)
+    )
     if error:
         return {"error": error.get("error"), "code": error.get("code")}
 
@@ -2225,7 +2318,10 @@ def _run_screencapture_window_probe(window):
     os.close(fd)
     try:
         result = _run_probe_command(
-            _macos_screencapture_command(window["window_id"], tmp_path),
+            _macos_screencapture_command(
+                window["window_id"], tmp_path,
+                no_shadow=window.get("owner_name") == "Device Hub",
+            ),
             timeout=12,
         )
         dimensions = _png_dimensions(tmp_path)
@@ -2270,7 +2366,7 @@ def ios_coordinate_map(vm_service_url=None, device_id=None, device_name=None):
     if device_name:
         result["device_name"] = device_name
 
-    screen = _ios_simulator_screen_metadata(device_name=device_name)
+    screen = _ios_simulator_screen_metadata(device_id=device_id)
     result["screen"] = screen
     screenshot = _run_simctl_screenshot_probe(xcrun, device_id=device_id)
     result["native_screenshot"] = screenshot
@@ -2280,9 +2376,7 @@ def ios_coordinate_map(vm_service_url=None, device_id=None, device_name=None):
         xcrun, device_id=device_id, window=window
     )
     result["device_content_match"] = content_match
-    result["simulator_accessibility"] = (
-        _ios_simulator_accessibility_snapshot(device_name=device_name)
-    )
+    result["simulator_accessibility"] = _ios_simulator_accessibility_snapshot(window)
 
     inspector_snapshot = None
     if vm_service_url:
@@ -2401,11 +2495,12 @@ def _disable_ios_window_dependent_actions_when_unavailable(status):
     error = screen.get("error")
     if not error:
         return status
-    status["actions"]["tap"] = {
-        "supported": False,
-        "selectors": [],
-        "reason": f"Simulator window unavailable: {error}",
-    }
+    for action in ("tap", "type", "press", "scroll"):
+        status["actions"][action] = {
+            "supported": False,
+            "selectors": [],
+            "reason": f"Simulator window unavailable: {error}",
+        }
     return status
 
 
@@ -2451,22 +2546,23 @@ def _macos_window_screen_metadata(window):
     }
 
 
-def _ios_tap_coordinates(x, y, device_name=None):
-    window, window_error = _ios_first_simulator_window(
-        device_name=device_name
-    )
+def _ios_tap_coordinates(x, y, device_id=None, *, mapped_window=None):
+    window, window_error = _ios_first_simulator_window(device_id)
     if window_error:
         return bridge_error(
             f"Failed to get Simulator window: {window_error}",
             "BACKEND_ERROR",
         )
 
+    if mapped_window is not None and window != mapped_window:
+        return bridge_error("Simulator window changed during mapping", "BACKEND_ERROR")
+
     bounds = window["bounds"]
     win_x = bounds["x"]
     win_y = bounds["y"]
     win_w = bounds["width"]
     win_h = bounds["height"]
-    if x >= win_w or y >= win_h:
+    if x < 0 or y < 0 or x >= win_w or y >= win_h:
         return bridge_error(
             "Tap coordinates are outside the Simulator window",
             "INVALID_BODY",
@@ -2477,6 +2573,26 @@ def _ios_tap_coordinates(x, y, device_name=None):
 
     screen_x = win_x + x
     screen_y = win_y + y
+    try:
+        target = _macos_accessibility_hit_window(screen_x, screen_y)
+        windows = _macos_coregraphics_windows()
+    except (OSError, ValueError) as error:
+        return bridge_error(f"Failed to verify simulator click target: {error}", "BACKEND_ERROR")
+    expected_frame = (win_x, win_y, win_w, win_h)
+    if target != (window["pid"], expected_frame):
+        return bridge_error(
+            "Simulator window is not the verified click target; bring it to the front and retry",
+            "BACKEND_ERROR",
+        )
+    # AX gives us a process and a frame, not a CoreGraphics window ID. Only
+    # accept that identity if there is one matching live top-level window.
+    matches = [item for item in windows
+               if item.get("pid") == window["pid"] and item.get("bounds") == expected_frame
+               and item.get("layer") == 0 and item.get("onscreen") and item.get("alpha")]
+    if (len(matches) != 1 or matches[0].get("window_id") != window["window_id"]
+            or matches[0].get("name") != window["name"]
+            or matches[0].get("owner_name") != window["owner_name"]):
+        return bridge_error("Simulator window changed or became ambiguous before the click", "BACKEND_ERROR")
     error = _macos_post_mouse_click(screen_x, screen_y)
     if error:
         return error
@@ -2489,6 +2605,77 @@ def _ios_tap_coordinates(x, y, device_name=None):
         "screen_y": screen_y,
         "window": window,
     }
+
+
+def _macos_accessibility_hit_window(screen_x, screen_y):
+    # CoreGraphics bounds include click-through overlays. AX performs a hit
+    # test instead, in the same global top-left coordinate space as CG.
+    _, cf = _load_macos_libs()
+    ax = ctypes.CDLL("/System/Library/Frameworks/ApplicationServices.framework/ApplicationServices")
+    ref = ctypes.c_void_p
+    status = ctypes.c_int32
+    ax.AXUIElementCreateSystemWide.argtypes = []
+    ax.AXUIElementCreateSystemWide.restype = ref
+    ax.AXUIElementSetMessagingTimeout.argtypes = [ref, ctypes.c_float]
+    ax.AXUIElementSetMessagingTimeout.restype = status
+    ax.AXUIElementCopyElementAtPosition.argtypes = [ref, ctypes.c_float, ctypes.c_float, ctypes.POINTER(ref)]
+    ax.AXUIElementCopyElementAtPosition.restype = status
+    ax.AXUIElementCopyAttributeValue.argtypes = [ref, ref, ctypes.POINTER(ref)]
+    ax.AXUIElementCopyAttributeValue.restype = status
+    ax.AXUIElementGetPid.argtypes = [ref, ctypes.POINTER(status)]
+    ax.AXUIElementGetPid.restype = status
+    ax.AXValueGetValue.argtypes = [ref, ctypes.c_uint32, ref]
+    ax.AXValueGetValue.restype = ctypes.c_bool
+    cf.CFEqual.argtypes = [ref, ref]
+    cf.CFEqual.restype = ctypes.c_bool
+
+    owned = []
+
+    def keep(value):
+        if value:
+            owned.append(value)
+        return value
+
+    def string(name):
+        return keep(cf.CFStringCreateWithCString(None, name.encode("utf-8"), 0x08000100))
+
+    def attribute(element, name):
+        value = ref()
+        key = string(name)
+        if key and ax.AXUIElementCopyAttributeValue(element, key, ctypes.byref(value)) == 0:
+            return keep(value.value)
+        return None
+
+    try:
+        system = keep(ax.AXUIElementCreateSystemWide())
+        if not system or ax.AXUIElementSetMessagingTimeout(system, 2) != 0:
+            raise ValueError("cannot initialize the Accessibility hit test")
+        hit = ref()
+        result = ax.AXUIElementCopyElementAtPosition(system, screen_x, screen_y, ctypes.byref(hit))
+        if result != 0 or not keep(hit.value):
+            raise ValueError(f"Accessibility hit test returned no element ({result})")
+        window = attribute(hit, "AXWindow")
+        if not window:
+            role = attribute(hit, "AXRole")
+            window_role = string("AXWindow")
+            if not role or not window_role or not cf.CFEqual(role, window_role):
+                raise ValueError("Accessibility could not identify the window at the point")
+            window = hit
+        pid = status()
+        if ax.AXUIElementGetPid(window, ctypes.byref(pid)) != 0:
+            raise ValueError("Accessibility could not identify the process at the point")
+        frame = []
+        # AXValue CGPoint and CGSize each contain two CGFloat values.
+        for name, value_type in (("AXPosition", 1), ("AXSize", 2)):
+            value = attribute(window, name)
+            pair = _CGPoint()
+            if not value or not ax.AXValueGetValue(value, value_type, ctypes.byref(pair)):
+                raise ValueError("Accessibility could not verify the click target's frame")
+            frame.extend((pair.x, pair.y))
+        return pid.value, tuple(frame)
+    finally:
+        for value in reversed(owned):
+            cf.CFRelease(value)
 
 
 def _macos_post_mouse_click(screen_x, screen_y):
@@ -2593,7 +2780,7 @@ def _macos_scroll(app_name, parsed):
     }
 
 
-def _ios_scroll(parsed):
+def _ios_scroll(parsed, window):
     key = _scroll_key_from_parsed(parsed)
 
     if not key:
@@ -2601,7 +2788,7 @@ def _ios_scroll(parsed):
             "'move' must be one of top, up, down", "INVALID_BODY", **parsed
         )
 
-    result = _ios_press_key(key)
+    result = _ios_press_key(key, window)
     if "error" in result:
         return result
     return {
@@ -2664,12 +2851,10 @@ def _macos_desktop_dispatch(app_name, action, parsed, vm_service_url=None):
     )
 
 
-def _ios_simulator_dispatch(
-    action, parsed, vm_service_url=None, device_name=None, device_id=None
-):
+def _ios_simulator_dispatch(action, parsed, vm_service_url=None, device_id=None):
     if action == "tap" and "x" in parsed:
         result = _ios_tap_coordinates(
-            parsed["x"], parsed["y"], device_name=device_name
+            parsed["x"], parsed["y"], device_id=device_id
         )
         return result, _ui_backend_status(result)
     if action == "tap" and "text" in parsed:
@@ -2678,7 +2863,6 @@ def _ios_simulator_dispatch(
             parsed["text"],
             vm_service_url=vm_service_url,
             device_id=device_id,
-            device_name=device_name,
         )
         return result, _ui_backend_status(result)
     if action == "tap" and "key" in parsed:
@@ -2687,17 +2871,18 @@ def _ios_simulator_dispatch(
             parsed["key"],
             vm_service_url=vm_service_url,
             device_id=device_id,
-            device_name=device_name,
         )
         return result, _ui_backend_status(result)
-    if action == "type":
-        result = _ios_type_text(parsed["text"])
-        return result, _ui_backend_status(result)
-    if action == "press":
-        result = _ios_press_key(parsed["key"])
-        return result, _ui_backend_status(result)
-    if action == "scroll":
-        result = _ios_scroll(parsed)
+    if action in ("type", "press", "scroll"):
+        window, error = _ios_first_simulator_window(device_id)
+        if error:
+            return bridge_error(f"Simulator window unavailable: {error}", "UNSUPPORTED_TARGET"), 501
+        if action == "type":
+            result = _ios_type_text(parsed["text"], window)
+        elif action == "press":
+            result = _ios_press_key(parsed["key"], window)
+        else:
+            result = _ios_scroll(parsed, window)
         return result, _ui_backend_status(result)
     if action == "inspect":
         result = _ios_inspect(parsed, vm_service_url)
@@ -2859,8 +3044,9 @@ def _macos_get_app_window_info(app_name):
     return window, None
 
 
-def _macos_screencapture_command(window_id, output_path):
-    return ["screencapture", "-x", f"-l{int(window_id)}", output_path]
+def _macos_screencapture_command(window_id, output_path, *, no_shadow=False):
+    options = ["-o"] if no_shadow else []
+    return ["screencapture", "-x", *options, f"-l{int(window_id)}", output_path]
 
 
 def dispatch_ui_action(state, action, parsed, automation=None):
@@ -2876,8 +3062,7 @@ def dispatch_ui_action(state, action, parsed, automation=None):
             action,
             parsed,
             state.vm_service_url,
-            device_name=device.get("name"),
-            device_id=state.device_id,
+            device_id=device.get("id") or state.device_id,
         )
     return (
         bridge_error(
@@ -3472,24 +3657,51 @@ def _sampled_crop_score(native, host, crop, columns=12, rows=24):
     return diff / samples if samples else math.inf
 
 
+def _devicehub_viewport_border(host, crop, inset):
+    x, y, w, h = (crop[key] for key in ("x", "y", "width", "height"))
+    right, bottom = x + w - 1, y + h - 1
+    if (x < inset or y < inset or right + inset >= host["width"]
+            or bottom + inset >= host["height"] or min(w, h) <= 2 * inset):
+        return 0
+
+    # Both sides of every edge must differ. Interior-only matches can have a
+    # good RGB score while mapping into the wrong part of the device display.
+    def contrast(points):
+        return sum(sum(abs(a - b) for a, b in zip(
+            _rgb_at(host, ix, iy), _rgb_at(host, ox, oy),
+        )) for ix, iy, ox, oy in points) / 12
+
+    xs = [x + w * i // 5 for i in range(1, 5)]
+    ys = [y + h * i // 5 for i in range(1, 5)]
+    return min(
+        contrast((x + inset, py, x - inset, py) for py in ys),
+        contrast((right - inset, py, right + inset, py) for py in ys),
+        contrast((px, y + inset, px, y - inset) for px in xs),
+        contrast((px, bottom - inset, px, bottom + inset) for px in xs),
+    )
+
+
 def _ios_content_match_search(native, host, region, samples=(10, 18),
                               step=8, height_step=12,
-                              focus=None):
+                              focus=None, min_height_ratio=0.70,
+                              border_inset=0):
     aspect = native["width"] / native["height"]
     region_x = int(round(region["x"]))
     region_y = int(round(region["y"]))
     region_w = int(round(region["width"]))
     region_h = int(round(region["height"]))
-    min_h = min(region_h, max(20, int(region_h * 0.70)))
+    min_h = min(region_h, max(20, int(region_h * min_height_ratio)))
     max_h = region_h
 
     if focus:
-        h_start = max(min_h, focus["height"] - height_step)
-        h_end = min(max_h, focus["height"] + height_step)
-        x_start = max(0, focus["local_x"] - step * 2)
-        x_end = min(region_w, focus["local_x"] + step * 2)
-        y_start = max(0, focus["local_y"] - step * 2)
-        y_end = min(region_h, focus["local_y"] + step * 2)
+        height_radius = 20 if border_inset else height_step
+        h_start = max(min_h, focus["height"] - height_radius)
+        h_end = min(max_h, focus["height"] + height_radius)
+        radius = 16 if border_inset else step * 2
+        x_start = max(0, focus["local_x"] - radius)
+        x_end = min(region_w, focus["local_x"] + radius)
+        y_start = max(0, focus["local_y"] - radius)
+        y_end = min(region_h, focus["local_y"] + radius)
     else:
         h_start, h_end = min_h, max_h
         x_start, x_end = 0, region_w
@@ -3514,12 +3726,17 @@ def _ios_content_match_search(native, host, region, samples=(10, 18),
                     "width": width,
                     "height": height,
                 }
+                border = _devicehub_viewport_border(host, crop, border_inset) if border_inset else 0
+                if border_inset and border < 18:
+                    continue
                 score = _sampled_crop_score(
                     native, host, crop, columns=columns, rows=rows
                 )
-                if not best or score < best["score"]:
+                rank = score - 0.14 * border
+                if not best or rank < best["rank"]:
                     best = {
                         "score": score,
+                        "rank": rank,
                         "crop": crop,
                         "local_x": local_x,
                         "local_y": local_y,
@@ -3540,19 +3757,35 @@ def _estimate_ios_host_window_content_match(native, host, window):
     if window_w <= 0 or window_h <= 0:
         return {"error": "Simulator window bounds are invalid"}
 
-    margin_left = max(0, int(round((host["width"] - window_w) / 2)))
-    margin_top = max(0, int(round((host["height"] - window_h) / 2)))
-    region = {
-        "x": margin_left,
-        "y": margin_top,
-        "width": min(window_w, host["width"] - margin_left),
-        "height": min(window_h, host["height"] - margin_top),
-    }
+    device_hub = window.get("owner_name") == "Device Hub"
+    pixels_per_point = 1
+    if device_hub:
+        # A shadowless capture covers the exact window, possibly in Retina
+        # pixels rather than window points.
+        pixels_per_point = host["width"] / window_w
+        if not math.isclose(pixels_per_point, host["height"] / window_h, rel_tol=0.01):
+            return {"error": "Device Hub screenshot does not cover the selected window"}
+        margin_left = margin_top = 0
+        region = {"x": 0, "y": 0, "width": host["width"], "height": host["height"]}
+    else:
+        margin_left = max(0, int(round((host["width"] - window_w) / 2)))
+        margin_top = max(0, int(round((host["height"] - window_h) / 2)))
+        region = {
+            "x": margin_left,
+            "y": margin_top,
+            "width": min(window_w, host["width"] - margin_left),
+            "height": min(window_h, host["height"] - margin_top),
+        }
     if region["width"] <= 0 or region["height"] <= 0:
         return {"error": "host window screenshot is smaller than search region"}
 
+    # Device Hub can zoom a phone to a fraction of its outer window.
+    min_height_ratio = 0.25 if device_hub else 0.70
     coarse = _ios_content_match_search(
-        native, host, region, samples=(8, 14), step=8, height_step=16
+        native, host, region,
+        samples=(8, 14), step=8, height_step=16,
+        min_height_ratio=min_height_ratio,
+        border_inset=9 if device_hub else 0,
     )
     if not coarse:
         return {"error": "no candidate content rectangle could be searched"}
@@ -3564,11 +3797,17 @@ def _estimate_ios_host_window_content_match(native, host, window):
         step=2,
         height_step=2,
         focus=coarse,
-    ) or coarse
-
+        min_height_ratio=min_height_ratio,
+        border_inset=2 if device_hub else 0,
+    )
+    if device_hub and not refined:
+        return {"error": "No distinct device viewport found in Device Hub"}
+    refined = refined or coarse
     crop = refined["crop"]
-    local_x = crop["x"] - margin_left
-    local_y = crop["y"] - margin_top
+    local_x = (crop["x"] - margin_left) / pixels_per_point
+    local_y = (crop["y"] - margin_top) / pixels_per_point
+    point_width = crop["width"] / pixels_per_point
+    point_height = crop["height"] / pixels_per_point
     return {
         "available": True,
         "method": "sampled-normalized-rgb-png-match",
@@ -3604,15 +3843,15 @@ def _estimate_ios_host_window_content_match(native, host, window):
             "simulator_window_rect_estimate": {
                 "x": _display_number(local_x),
                 "y": _display_number(local_y),
-                "w": crop["width"],
-                "h": crop["height"],
+                "w": _display_number(point_width),
+                "h": _display_number(point_height),
                 "coordinate_space": "simulator-window-points",
             },
             "native_pixels_to_simulator_window_points": _scale_report(
                 "native-device-pixels",
                 "simulator-window-points",
-                crop["width"] / native["width"],
-                crop["height"] / native["height"],
+                point_width / native["width"],
+                point_height / native["height"],
                 model="sampled-image-match",
             ),
         },
@@ -3636,8 +3875,7 @@ def _content_match_score(content_match):
         return None
 
 
-def _content_match_plausible_for_root(content_match, root_size,
-                                      min_ratio=0.92, max_ratio=1.08):
+def _content_match_plausible_for_root(content_match, root_size, window=None):
     rect = _matched_content_rect(content_match)
     if not rect or not root_size:
         return True
@@ -3646,16 +3884,18 @@ def _content_match_plausible_for_root(content_match, root_size,
         height_ratio = float(rect["h"]) / float(root_size["height"])
     except (KeyError, TypeError, ValueError, ZeroDivisionError):
         return True
-    return (
-        min_ratio <= width_ratio <= max_ratio
-        and min_ratio <= height_ratio <= max_ratio
-    )
+    if (window or {}).get("owner_name") == "Device Hub":
+        return (
+            width_ratio > 0 and height_ratio > 0
+            and math.isclose(width_ratio, height_ratio, rel_tol=0.08)
+        )
+    return 0.92 <= width_ratio <= 1.08 and 0.92 <= height_ratio <= 1.08
 
 
-def _content_match_rank(content_match, root_size):
+def _content_match_rank(content_match, root_size, window):
     score = _content_match_score(content_match)
     score_rank = score if score is not None else math.inf
-    plausible = _content_match_plausible_for_root(content_match, root_size)
+    plausible = _content_match_plausible_for_root(content_match, root_size, window)
     return (0 if plausible else 1, score_rank)
 
 
@@ -3689,8 +3929,8 @@ def _ios_host_window_content_match_probe_best_effort(
         )
         matched_rect = _matched_content_rect(content_match)
         score = _content_match_score(content_match)
-        rank = _content_match_rank(content_match, root_size)
-        plausible = _content_match_plausible_for_root(content_match, root_size)
+        rank = _content_match_rank(content_match, root_size, window)
+        plausible = _content_match_plausible_for_root(content_match, root_size, window)
         if matched_rect:
             if best_match is None or best_rank is None or rank < best_rank:
                 best_match = content_match
@@ -3764,7 +4004,8 @@ def _ios_host_window_content_match_probe(xcrun, device_id, window):
             native_path,
         ]
         host_command = _macos_screencapture_command(
-            window["window_id"], host_path
+            window["window_id"], host_path,
+            no_shadow=window.get("owner_name") == "Device Hub",
         )
         native_result = _run_probe_command(native_command, timeout=12)
         host_result = _run_probe_command(host_command, timeout=12)
@@ -3840,8 +4081,9 @@ def _ios_simulator_window_candidates():
     for window in windows:
         owner = str(window.get("owner_name") or "")
         title = str(window.get("name") or "")
-        haystack = f"{owner} {title}".lower()
-        if "simulator" not in haystack:
+        pid = window.get("pid")
+        window_id = window.get("window_id")
+        if owner not in _IOS_WINDOW_APP_IDS or not pid or window_id is None:
             continue
         if window.get("layer") not in (None, 0):
             continue
@@ -3856,8 +4098,8 @@ def _ios_simulator_window_candidates():
         if width <= 0 or height <= 0:
             continue
         candidates.append({
-            "window_id": window.get("window_id"),
-            "pid": window.get("pid"),
+            "window_id": int(window_id),
+            "pid": int(pid),
             "owner_name": owner,
             "name": title,
             "bounds": {
@@ -3874,7 +4116,7 @@ def _ios_simulator_window_candidates():
             window["bounds"]["x"],
         )
     )
-    return {"candidates": candidates[:10], "count": len(candidates)}
+    return {"candidates": candidates, "count": len(candidates)}
 
 
 def ios_simulator_probe(device_id=None):
@@ -4656,7 +4898,7 @@ class FlutterBridgeHandler(BaseHTTPRequestHandler):
                 self._send_json(
                     ios_coordinate_map(
                         self.bridge_state.vm_service_url,
-                        device_id=self.bridge_state.device_id,
+                        device_id=device.get("id") or self.bridge_state.device_id,
                         device_name=device.get("name"),
                     )
                 )

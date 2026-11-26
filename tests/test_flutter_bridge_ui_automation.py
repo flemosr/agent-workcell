@@ -319,7 +319,7 @@ class UiAutomationCapabilityTests(unittest.TestCase):
             status["actions"]["wait"]["selectors"], ["text", "key"]
         )
 
-    def test_ios_screen_error_disables_coordinate_tap_capability(self):
+    def test_ios_screen_error_disables_host_input_capabilities(self):
         target = bridge.classify_device("8F0F", ios_device())
         status = bridge.build_ui_automation_status(
             bridge_status="running",
@@ -327,18 +327,18 @@ class UiAutomationCapabilityTests(unittest.TestCase):
             has_vm_service=True,
             device_id="8F0F",
             target=target,
-            tools={"xcrun": True, "screencapture": True},
+            tools={"xcrun": True, "osascript": True, "screencapture": True},
         )
         status["screen"] = {"error": "no visible Simulator window found"}
 
         bridge._disable_ios_window_dependent_actions_when_unavailable(status)
 
-        self.assertFalse(status["actions"]["tap"]["supported"])
-        self.assertEqual(status["actions"]["tap"]["selectors"], [])
-        self.assertIn(
-            "Simulator window unavailable",
-            status["actions"]["tap"]["reason"],
-        )
+        for action in ("tap", "type", "press", "scroll"):
+            with self.subTest(action=action):
+                capability = status["actions"][action]
+                self.assertFalse(capability["supported"])
+                self.assertEqual(capability["selectors"], [])
+                self.assertIn("Simulator window unavailable", capability["reason"])
         self.assertTrue(status["actions"]["inspect"]["supported"])
         self.assertTrue(status["actions"]["wait"]["supported"])
 
@@ -355,10 +355,9 @@ class UiAutomationCapabilityTests(unittest.TestCase):
 
         bridge._disable_ios_host_keyboard_actions_when_unavailable(status)
 
-        self.assertFalse(status["actions"]["type"]["supported"])
-        self.assertFalse(status["actions"]["press"]["supported"])
-        self.assertFalse(status["actions"]["scroll"]["supported"])
-        self.assertIn("osascript", status["actions"]["type"]["reason"])
+        for action in ("type", "press", "scroll"):
+            self.assertFalse(status["actions"][action]["supported"])
+            self.assertIn("osascript", status["actions"][action]["reason"])
         self.assertTrue(status["actions"]["tap"]["supported"])
         self.assertTrue(status["actions"]["inspect"]["supported"])
         self.assertTrue(status["actions"]["wait"]["supported"])
@@ -567,10 +566,20 @@ class MacosScreenshotHelperTests(unittest.TestCase):
                 "bounds": (10, 20, 300, 600),
             },
             {
+                "pid": 15975,
+                "window_id": 1608,
+                "owner_name": "Device Hub",
+                "name": "iPhone 17e",
+                "layer": 0,
+                "onscreen": True,
+                "alpha": 1,
+                "bounds": (2060, 81, 882, 800),
+            },
+            {
                 "pid": 3,
                 "window_id": 4,
                 "owner_name": "Terminal",
-                "name": "shell",
+                "name": "Simulator shell",
                 "layer": 0,
                 "onscreen": True,
                 "alpha": 1,
@@ -582,60 +591,43 @@ class MacosScreenshotHelperTests(unittest.TestCase):
         ):
             result = bridge._ios_simulator_window_candidates()
 
-        self.assertEqual(result["count"], 1)
-        self.assertEqual(result["candidates"][0]["owner_name"], "Simulator")
-        self.assertEqual(result["candidates"][0]["bounds"]["height"], 600)
+        self.assertEqual(result["count"], 2)
+        self.assertEqual(
+            [(item["owner_name"], item["window_id"]) for item in result["candidates"]],
+            [("Device Hub", 1608), ("Simulator", 2)],
+        )
 
-    def test_ios_first_simulator_window_prefers_matching_device_name(self):
-        candidates = {
-            "candidates": [
-                {
-                    "window_id": 1,
-                    "owner_name": "Simulator",
-                    "name": "iPad Pro",
-                    "bounds": {"x": 0, "y": 0, "width": 800, "height": 1000},
-                },
-                {
-                    "window_id": 2,
-                    "owner_name": "Simulator",
-                    "name": "iPhone 17",
-                    "bounds": {"x": 0, "y": 0, "width": 456, "height": 972},
-                },
-            ],
-            "count": 2,
-        }
-        with mock.patch.object(
-            bridge_ios, "_ios_simulator_window_candidates", return_value=candidates
-        ):
-            window, error = bridge._ios_first_simulator_window("iPhone 17")
+    def test_ios_selects_unique_window_by_booted_uuid_not_prefix(self):
+        legacy = {**simulator_window(100, 200, 456, 972), "name": "iPhone 17 — iOS 26.4"}
+        device_hub = {**simulator_window(100, 200, 456, 972), "pid": 456,
+                      "window_id": 2, "owner_name": "Device Hub", "name": "iPhone 17e"}
+        devices = [
+            {"udid": "LEGACY", "name": "iPhone 17"},
+            {"udid": "HUB", "name": "iPhone 17e"},
+        ]
+        for device_id, expected in (("legacy", legacy), ("HUB", device_hub)):
+            with self.subTest(device_id=device_id):
+                window, error = bridge._select_ios_simulator_window(
+                    [device_hub, legacy], devices, device_id,
+                )
+                self.assertIsNone(error)
+                self.assertEqual(window["window_id"], expected["window_id"])
 
-        self.assertIsNone(error)
-        self.assertEqual(window["window_id"], 2)
-        self.assertEqual(window["selection"], "device-name-match")
-
-    def test_ios_first_simulator_window_rejects_ambiguous_unmatched_device(self):
-        candidates = {
-            "candidates": [
-                {
-                    "window_id": 1,
-                    "name": "iPad Pro",
-                    "bounds": {"x": 0, "y": 0, "width": 800, "height": 1000},
-                },
-                {
-                    "window_id": 2,
-                    "name": "iPhone 17",
-                    "bounds": {"x": 0, "y": 0, "width": 456, "height": 972},
-                },
-            ],
-            "count": 2,
-        }
-        with mock.patch.object(
-            bridge_ios, "_ios_simulator_window_candidates", return_value=candidates
-        ):
-            window, error = bridge._ios_first_simulator_window("iPhone SE")
-
-        self.assertIsNone(window)
-        self.assertIn("matched device 'iPhone SE'", error)
+    def test_ios_rejects_unmatched_duplicate_or_unbooted_targets(self):
+        selected = {"udid": "A", "name": "iPhone 17"}
+        exact = {**simulator_window(100, 200, 456, 972), "owner_name": "Device Hub"}
+        cases = (
+            ("unmatched", [{**exact, "name": "iPhone 17e"}], [selected]),
+            ("duplicate booted name", [exact], [selected, {**selected, "udid": "B"}]),
+            ("duplicate windows", [exact, {**exact, "window_id": 2}], [selected]),
+            ("shared AX frame", [exact, {**exact, "name": "iPhone 17e", "window_id": 2}], [selected]),
+            ("not booted", [exact], [{**selected, "udid": "B"}]),
+        )
+        for label, windows, devices in cases:
+            with self.subTest(case=label):
+                window, error = bridge._select_ios_simulator_window(windows, devices, "A")
+                self.assertIsNone(window)
+                self.assertIsNotNone(error)
 
     def test_png_dimensions_reads_png_header(self):
         with tempfile.NamedTemporaryFile(suffix=".png") as f:
@@ -735,6 +727,33 @@ class MacosScreenshotHelperTests(unittest.TestCase):
                 "coordinate_space": "simulator-window-points",
             },
         )
+
+    def test_devicehub_maps_zoomed_viewport_to_window_points(self):
+        native_width, native_height = 96, 192
+        native_pixels = bytes(
+            channel
+            for y in range(native_height)
+            for x in range(native_width)
+            for channel in (140 + x // 2, 120 + y // 2, 180)
+        )
+        native = {"width": native_width, "height": native_height, "pixels": native_pixels}
+        host_width, host_height = 160, 180
+        host_pixels = bytearray([24] * host_width * host_height * 3)
+        x0, y0 = 58, 48
+        for y in range(native_height // 2):
+            for x in range(native_width // 2):
+                source = ((2 * y) * native_width + 2 * x) * 3
+                dest = ((y0 + y) * host_width + x0 + x) * 3
+                host_pixels[dest:dest + 3] = native_pixels[source:source + 3]
+        host = {"width": host_width, "height": host_height, "pixels": bytes(host_pixels)}
+        window = {"owner_name": "Device Hub", "bounds": {"width": 80, "height": 90}}
+
+        mapped = bridge._estimate_ios_host_window_content_match(native, host, window)
+
+        self.assertLess(mapped["score_mean_abs_rgb"], 10)
+        rect = mapped["best_match"]["simulator_window_rect_estimate"]
+        for axis, expected in (("x", 29), ("y", 24), ("w", 24), ("h", 48)):
+            self.assertAlmostEqual(rect[axis], expected, delta=1.5)
 
     def test_ios_coordinate_map_reports_mapping_estimates(self):
         window = simulator_window(100, 200, 456, 972)
@@ -862,13 +881,11 @@ class MacosScreenshotHelperTests(unittest.TestCase):
             "AXGroup\t\tLCD\t\t\t\t105\t270\t446\t902\n"
         )
         with mock.patch.object(
-            bridge_ios, "_ios_first_simulator_window", return_value=(window, None)
-        ), mock.patch.object(
             bridge.shutil, "which", return_value="/usr/bin/osascript"
         ), mock.patch.object(
             bridge_ios, "_run_osascript_capture", return_value=(stdout, None)
         ):
-            result = bridge._ios_simulator_accessibility_snapshot("iPhone 17")
+            result = bridge._ios_simulator_accessibility_snapshot(window)
 
         self.assertEqual(result["element_count"], 2)
         self.assertEqual(result["raw_line_count"], 2)
@@ -886,13 +903,11 @@ class MacosScreenshotHelperTests(unittest.TestCase):
         window = simulator_window(100, 200, 456, 972)
         stdout = "AXGroup\t\tContainer\t\t\t\t\t\t\t\n"
         with mock.patch.object(
-            bridge_ios, "_ios_first_simulator_window", return_value=(window, None)
-        ), mock.patch.object(
             bridge.shutil, "which", return_value="/usr/bin/osascript"
         ), mock.patch.object(
             bridge_ios, "_run_osascript_capture", return_value=(stdout, None)
         ):
-            result = bridge._ios_simulator_accessibility_snapshot("iPhone 17")
+            result = bridge._ios_simulator_accessibility_snapshot(window)
 
         self.assertEqual(result["raw_line_count"], 1)
         self.assertEqual(result["parsed_element_count"], 1)
@@ -1627,54 +1642,57 @@ SemanticsNode#0
         self.assertEqual(result["key"], "add_item_button")
 
     def test_ios_type_text_sends_keystrokes_without_echoing_text(self):
+        window = {**simulator_window(0, 0, 300, 600), "owner_name": "Device Hub"}
         with mock.patch.object(
             bridge_ios, "_macos_type", return_value={"action": "type"}
         ) as type_text:
-            result = bridge._ios_type_text("secret text")
+            result = bridge._ios_type_text("secret text", window)
 
-        type_text.assert_called_once_with("Simulator", "secret text")
+        type_text.assert_called_once_with("Device Hub", "secret text", window=window)
         self.assertEqual(result["action"], "type")
         self.assertEqual(result["text_length"], len("secret text"))
         self.assertEqual(result["method"], "host-keystroke-to-simulator")
         self.assertNotIn("text", result)
 
     def test_ios_press_key_sends_key_to_simulator(self):
+        window = simulator_window(0, 0, 300, 600)
         with mock.patch.object(
             bridge_ios, "_macos_press", return_value={"action": "press"}
         ) as press:
-            result = bridge._ios_press_key("enter")
+            result = bridge._ios_press_key("enter", window)
 
-        press.assert_called_once_with("Simulator", "enter")
+        press.assert_called_once_with("Simulator", "enter", window=window)
         self.assertEqual(result["action"], "press")
         self.assertEqual(result["method"], "host-keypress-to-simulator")
 
     def test_ios_dispatch_type_and_press(self):
+        window = simulator_window(0, 0, 300, 600)
         with mock.patch.object(
-            bridge_ios,
-            "_ios_type_text",
-            return_value={"action": "type"},
-        ) as type_text:
+            bridge_ios, "_ios_first_simulator_window", return_value=(window, None)
+        ), mock.patch.object(
+            bridge_ios, "_ios_type_text", return_value={"action": "type"}
+        ) as type_text, mock.patch.object(
+            bridge_ios, "_ios_press_key", return_value={"action": "press"}
+        ) as press_key:
             type_result, type_status = bridge._ios_simulator_dispatch(
                 "type", {"text": "hello"}, device_id="8F0F"
             )
-        with mock.patch.object(
-            bridge_ios,
-            "_ios_press_key",
-            return_value={"action": "press"},
-        ) as press_key:
             press_result, press_status = bridge._ios_simulator_dispatch(
                 "press", {"key": "enter"}, device_id="8F0F"
             )
 
-        type_text.assert_called_once_with("hello")
-        press_key.assert_called_once_with("enter")
+        type_text.assert_called_once_with("hello", window)
+        press_key.assert_called_once_with("enter", window)
         self.assertEqual(type_status, 200)
         self.assertEqual(press_status, 200)
         self.assertEqual(type_result["action"], "type")
         self.assertEqual(press_result["action"], "press")
 
     def test_ios_scroll_dispatch_reports_key_approximation(self):
+        window = simulator_window(0, 0, 300, 600)
         with mock.patch.object(
+            bridge_ios, "_ios_first_simulator_window", return_value=(window, None)
+        ), mock.patch.object(
             bridge_ios,
             "_ios_press_key",
             return_value={"action": "press", "key": "pagedown"},
@@ -1683,7 +1701,7 @@ SemanticsNode#0
                 "scroll", {"move": "down"}, device_id="8F0F"
             )
 
-        press_key.assert_called_once_with("pagedown")
+        press_key.assert_called_once_with("pagedown", window)
         self.assertEqual(status, 200)
         self.assertEqual(result["action"], "scroll")
         self.assertEqual(result["move"], "down")
@@ -1693,7 +1711,10 @@ SemanticsNode#0
         self.assertEqual(result["method"], "host-keypress-to-simulator")
 
     def test_ios_scroll_dispatch_uses_backend_error_status(self):
+        window = simulator_window(0, 0, 300, 600)
         with mock.patch.object(
+            bridge_ios, "_ios_first_simulator_window", return_value=(window, None)
+        ), mock.patch.object(
             bridge_ios,
             "_ios_press_key",
             return_value={"error": "osascript failed", "code": "BACKEND_ERROR"},
@@ -1741,7 +1762,6 @@ SemanticsNode#0
                 "task_title_field",
                 vm_service_url="http://127.0.0.1:123/abc=/",
                 device_id="8F0F",
-                device_name="iPhone 17",
             )
 
         semantics.assert_called_once_with("http://127.0.0.1:123/abc=/")
@@ -1791,7 +1811,6 @@ SemanticsNode#0
                 "legacy_value_key",
                 vm_service_url="http://127.0.0.1:123/abc=/",
                 device_id="8F0F",
-                device_name="iPhone 17",
             )
 
         inspector.assert_not_called()
@@ -1840,7 +1859,6 @@ SemanticsNode#0
                 "New item",
                 vm_service_url="http://127.0.0.1:123/abc=/",
                 device_id="8F0F",
-                device_name="iPhone 17",
             )
 
         screenshot_image.assert_called_once()
@@ -1895,7 +1913,6 @@ SemanticsNode#0
                 "new_task_fab",
                 vm_service_url="http://127.0.0.1:123/abc=/",
                 device_id="8F0F",
-                device_name="iPhone 17",
             )
 
         self.assertEqual(content_match.call_count, 3)
@@ -1941,7 +1958,6 @@ SemanticsNode#0
                 "new_task_fab",
                 vm_service_url="http://127.0.0.1:123/abc=/",
                 device_id="8F0F",
-                device_name="iPhone 17",
             )
 
         x, y = tap.call_args.args[:2]
@@ -2004,7 +2020,7 @@ SemanticsNode#0
                     result = bridge._ios_tap_selector(
                         "text", "Task title",
                         vm_service_url="http://127.0.0.1:123/abc=/",
-                        device_id="8F0F", device_name="iPhone 17",
+                        device_id="8F0F",
                     )
 
                 tap.assert_called_once()
@@ -2034,6 +2050,7 @@ SemanticsNode#0
         content_match = content_match_result(
             {"x": 10, "y": 20, "w": 50, "h": 100}, score_mean_abs_rgb=4.9,
         )
+        window = {"bounds": {"width": 60, "height": 120}}
         poor_element_match = {
             "x": 30, "y": 120, "w": 8, "h": 4,
             "score_mean_abs_rgb": 164.97,
@@ -2046,7 +2063,7 @@ SemanticsNode#0
             bridge.shutil, "which", return_value="/usr/bin/xcrun"
         ), mock.patch.object(
             bridge_ios, "_ios_first_simulator_window",
-            return_value=({"bounds": {"width": 60, "height": 120}}, None),
+            return_value=(window, None),
         ), mock.patch.object(
             bridge_ios, "_ios_host_window_content_match_probe",
             return_value=content_match,
@@ -2064,11 +2081,11 @@ SemanticsNode#0
             result = bridge._ios_tap_selector(
                 "text", "Task title",
                 vm_service_url="http://127.0.0.1:123/abc=/",
-                device_id="8F0F", device_name="iPhone 17",
+                device_id="8F0F",
             )
 
         # Logical center (4, 9), unit scale, content origin (10, 20).
-        tap.assert_called_once_with(14.0, 29.0, device_name="iPhone 17")
+        tap.assert_called_once_with(14.0, 29.0, device_id="8F0F", mapped_window=window)
         self.assertEqual(result["action"], "tap")
         self.assertEqual(result["text"], "Task title")
         self.assertEqual(result["method"], "flutter-inspector-rect-center")
@@ -2124,7 +2141,6 @@ SemanticsNode#0
                 "Add item",
                 vm_service_url=cache_key[0],
                 device_id=cache_key[1],
-                device_name="iPhone 17",
             )
 
         self.assertEqual(result["action"], "tap")
@@ -2142,7 +2158,6 @@ SemanticsNode#0
                 "tap",
                 {"key": "add_item_button"},
                 vm_service_url="http://127.0.0.1:123/abc=/",
-                device_name="iPhone 17",
                 device_id="8F0F",
             )
 
@@ -2151,28 +2166,45 @@ SemanticsNode#0
             "add_item_button",
             vm_service_url="http://127.0.0.1:123/abc=/",
             device_id="8F0F",
-            device_name="iPhone 17",
         )
         self.assertEqual(status, 200)
         self.assertEqual(result["action"], "tap")
 
-    def test_ios_tap_coordinates_use_simulator_window(self):
+    def test_ios_tap_coordinates_verify_mouse_hit_and_current_window(self):
         window = simulator_window(100, 200, 456, 972)
-        with mock.patch.object(
-            bridge_ios, "_ios_first_simulator_window", return_value=(window, None)
-        ), mock.patch.object(
-            bridge_ios, "_macos_post_mouse_click", return_value=None
-        ) as post_click:
-            result, status = bridge._ios_simulator_dispatch(
-                "tap",
-                {"x": 10, "y": 20},
-                vm_service_url="http://127.0.0.1:123/abc=/",
-            )
-
-        self.assertEqual(status, 200)
-        post_click.assert_called_once_with(110, 220)
-        self.assertEqual(result["coordinate_space"], "simulator-window-points")
-        self.assertEqual(result["window"], window)
+        frame = (100, 200, 456, 972)
+        visible = {**window, "bounds": frame, "onscreen": True, "alpha": 1, "layer": 0}
+        overlay = {"window_id": 99, "pid": 987, "bounds": (90, 90, 300, 500)}
+        match = (123, frame)
+        cases = (
+            ("click-through overlay", match, [visible], 200),
+            ("obstruction", (987, overlay["bounds"]), [visible], 500),
+            ("window moved", match, [{**visible, "bounds": (101, 200, 456, 972)}], 500),
+            ("window reused for another device", match, [{**visible, "name": "iPhone 17e"}], 500),
+            ("ambiguous frame", match, [visible, {**visible, "window_id": 3}], 500),
+        )
+        for case, target, current, expected_status in cases:
+            with self.subTest(case=case), mock.patch.object(
+                bridge_ios, "_ios_first_simulator_window", return_value=(window, None)
+            ), mock.patch.object(
+                bridge_ios, "_macos_accessibility_hit_window", return_value=target
+            ) as hit_test, mock.patch.object(
+                bridge_ios, "_macos_coregraphics_windows", return_value=[overlay, *current]
+            ), mock.patch.object(
+                bridge_ios, "_macos_post_mouse_click", return_value=None
+            ) as post_click:
+                result, status = bridge._ios_simulator_dispatch(
+                    "tap", {"x": 10, "y": 20}, device_id="8F0F",
+                )
+                hit_test.assert_called_once_with(110, 220)
+                self.assertEqual(status, expected_status)
+                if status == 200:
+                    post_click.assert_called_once_with(110, 220)
+                    self.assertEqual(result["coordinate_space"], "simulator-window-points")
+                    self.assertEqual(result["window"], window)
+                else:
+                    self.assertEqual(result["code"], "BACKEND_ERROR")
+                    post_click.assert_not_called()
 
     def test_ios_tap_coordinates_reject_outside_simulator_window(self):
         window = simulator_window(100, 200, 456, 972)
